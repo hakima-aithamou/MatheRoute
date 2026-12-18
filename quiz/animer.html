@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kahoot · Mathéroute</title>
+<link rel="stylesheet" href="quiz.css">
+</head>
+<body>
+<div class="qz-top"><a href="../index.html">← Mathéroute</a><span id="info"></span></div>
+<div id="app" class="qz-main"></div>
+<script src="reseau.js"></script>
+<script src="problemes.js"></script>
+<script src="questions.js"></script>
+<script>
+'use strict';
+/* Classroom screen (projected): create the game, show the PIN, the questions, the answers and the scores. */
+const app = document.getElementById('app'), info = document.getElementById('info');
+let game = null, questions = [], voice = true, st = null, timerPoll = null, tick = null, deadline = 0, spokenFor = -1, shown = '';
+try { const g = JSON.parse(sessionStorage.getItem('qz-hote') || 'null'); if (g) { game = g; questions = g.questions; voice = g.voice; } } catch (e) {}
+const joinUrl = (location.origin + location.pathname).replace(/animer\.html.*$/, '');
+
+function setup() {
+  const groups = [...new Set(QZ_THEMES.map(t => t.group))];
+  app.innerHTML = `<p class="qz-logo">Kahoot Mathéroute</p>
+  <form class="qz-card qz-setup" id="f">
+    <h2>Nouvelle partie</h2>
+    ${groups.map(g => `<fieldset><legend>${g}</legend><div class="qz-checks">${QZ_THEMES.filter(t => t.group === g).map(t =>
+      `<label><input type="checkbox" name="th" value="${t.id}"${t.id === 'add10' ? ' checked' : ''}>${t.label}</label>`).join('')}</div></fieldset>`).join('')}
+    <div class="qz-row">
+      <label>Questions <select name="n">${[5, 10, 15, 20, 25, 30].map(n => `<option${n === 10 ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+      <label>Temps par question <select name="t">${[10, 20, 30, 45, 60, 90].map(n => `<option value="${n}"${n === 30 ? ' selected' : ''}>${n} s</option>`).join('')}</select></label>
+      <label><input type="checkbox" name="voix" checked> Lire les questions à voix haute</label>
+    </div>
+    <button class="qz-btn violet" id="go">Créer la partie</button>
+    <div class="qz-err" id="err"></div>
+  </form>`;
+  const f = document.getElementById('f');
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const th = [...f.querySelectorAll('[name=th]:checked')].map(x => x.value), err = document.getElementById('err');
+    if (!th.length) { err.textContent = 'Choisis au moins un thème.'; return; }
+    questions = qzBuild(th, +f.n.value); voice = f.voix.checked;
+    f.go.disabled = true; err.textContent = '';
+    try {
+      const r = await qzCall('quiz_create', { p_questions: questions, p_time: +f.t.value });
+      game = { pin: r.pin, key: r.key, questions, voice };
+      sessionStorage.setItem('qz-hote', JSON.stringify(game));
+      poll();
+    } catch (x) { err.textContent = x.message; f.go.disabled = false; }
+  };
+}
+
+async function act(a) {
+  try { await qzCall('quiz_host_action', { p_pin: game.pin, p_key: game.key, p_action: a }); } catch (e) { alertBox(e.message); }
+  shown = ''; poll();
+}
+function alertBox(m) { info.textContent = m; setTimeout(() => { info.textContent = game ? 'PIN ' + game.pin : ''; }, 4000); }
+
+function tiles(q, s, reveal) {
+  return `<div class="qz-grid qz-host-grid">${q.a.map((t, i) => `<div class="qz-tile${reveal && i !== q.c ? ' faded' : ''}${reveal && i === q.c ? ' ok' : ''}" style="background:${QZ_SHAPES[i].color}">
+    ${QZ_SHAPES[i].svg}<span>${qzEsc(t)}</span>${reveal && i === q.c ? '<span class="chk">✔</span>' : ''}</div>`).join('')}</div>`;
+}
+
+function render(s) {
+  const sig = [s.state, s.index, s.players.length, s.answered].join('|');
+  info.textContent = 'PIN ' + game.pin;
+  const q = questions[s.index];
+  if (s.state === 'question') deadline = performance.now() + Math.max(0, s.time - s.elapsed) * 1000;
+  if (sig === shown) return; shown = sig;
+
+  if (s.state === 'lobby') {
+    app.innerHTML = `<div class="qz-pinbar"><small>Sur ton téléphone, va à <span class="qz-url">${qzEsc(joinUrl.replace(/^https?:\/\//, ''))}</span></small>
+      <small>et entre le code PIN :</small><b>${game.pin.slice(0, 3)} ${game.pin.slice(3)}</b></div>
+      <p class="qz-msg">${s.players.length} joueur${s.players.length > 1 ? 's' : ''}</p>
+      <div class="qz-names">${s.players.map(p => `<span>${qzEsc(p.name)}</span>`).join('')}</div>
+      <button class="qz-btn vert qz-host-btn" id="b"${s.players.length ? '' : ' disabled'}>Commencer</button>`;
+    document.getElementById('b').onclick = () => act('start');
+  } else if (s.state === 'question') {
+    const long = q.q.length > 30;
+    app.innerHTML = `<div class="qz-question${long ? ' long' : ''}">${qzEsc(q.q)}</div>
+      <div class="qz-mid"><div class="qz-timer" id="tm"></div>${q.img ? `<img class="qz-img" src="images/${q.img}.png" alt="">` : '<span></span>'}
+      <div class="qz-count"><b>${s.answered}</b>réponse${s.answered > 1 ? 's' : ''}</div></div>
+      ${tiles(q, s, false)}<button class="qz-btn qz-host-btn" id="b">Passer</button>`;
+    document.getElementById('b').onclick = () => act('reveal');
+    if (voice && spokenFor !== s.index) { spokenFor = s.index; qzSay(q.s); }
+    startTick(s);
+  } else if (s.state === 'reveal') {
+    const max = Math.max(1, ...s.counts);
+    app.innerHTML = `<div class="qz-question${q.q.length > 30 ? ' long' : ''}">${qzEsc(q.q)}</div>
+      <div class="qz-bars">${s.counts.map((c, i) => `<div class="qz-bar"${i !== q.c ? ' style="opacity:.45"' : ''}>${c}${i === q.c ? ' ✔' : ''}<div style="height:${8 + 80 * c / max}%;background:${QZ_SHAPES[i].color}">${QZ_SHAPES[i].svg}</div></div>`).join('')}</div>
+      ${tiles(q, s, true)}<button class="qz-btn violet qz-host-btn" id="b">Classement</button>`;
+    document.getElementById('b').onclick = () => act('board');
+    if (voice) qzSay('La bonne réponse est ' + q.a[q.c]);
+  } else if (s.state === 'board') {
+    const last = s.index + 1 >= s.total;
+    app.innerHTML = `<p class="qz-logo">Classement</p><div class="qz-board">${s.players.slice(0, 5).map(p => `<div><span>${qzEsc(p.name)}</span><span>${p.score}</span></div>`).join('')}</div>
+      <button class="qz-btn violet qz-host-btn" id="b">${last ? 'Résultats' : 'Question suivante'}</button>`;
+    document.getElementById('b').onclick = () => act('next');
+  } else if (s.state === 'end') {
+    const p = s.players;
+    const col = (k, cls) => p[k] ? `<div class="${cls}">${k + 1}<br>${qzEsc(p[k].name)}<small>${p[k].score} points</small></div>` : '';
+    app.innerHTML = `<p class="qz-logo">Podium</p><div class="qz-podium">${col(1, 'p2')}${col(0, 'p1')}${col(2, 'p3')}</div>
+      <div class="qz-board" style="max-height:30vh;overflow:auto">${p.slice(3).map((x, i) => `<div><span>${i + 4}. ${qzEsc(x.name)}</span><span>${x.score}</span></div>`).join('')}</div>
+      <button class="qz-btn violet qz-host-btn" id="b">Nouvelle partie</button>`;
+    document.getElementById('b').onclick = () => { sessionStorage.removeItem('qz-hote'); game = null; shown = ''; info.textContent = ''; setup(); };
+    if (voice && p[0]) qzSay('Bravo ' + p[0].name + ' !');
+  }
+}
+
+function startTick(s) {
+  clearInterval(tick);
+  const tm = document.getElementById('tm');
+  const step = () => {
+    const left = Math.ceil((deadline - performance.now()) / 1000);
+    if (tm) tm.textContent = Math.max(0, left);
+    if (left <= 0) { clearInterval(tick); act('reveal'); }
+  };
+  step(); tick = setInterval(step, 250);
+}
+
+async function poll() {
+  clearTimeout(timerPoll);
+  if (!game) return;
+  try {
+    st = await qzCall('quiz_host_state', { p_pin: game.pin, p_key: game.key });
+    // Everyone has answered: show the answer right away.
+    if (st.state === 'question' && st.players.length && st.answered >= st.players.length) { clearInterval(tick); return act('reveal'); }
+    if (st.state !== 'question') clearInterval(tick);
+    render(st);
+    if (st.state === 'end') return;
+  } catch (e) {
+    if (/introuvable/.test(e.message)) { sessionStorage.removeItem('qz-hote'); game = null; setup(); return; }
+  }
+  timerPoll = setTimeout(poll, 1000);
+}
+
+if (game) poll(); else setup();
+</script>
+</body>
+</html>

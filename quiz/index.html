@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Kahoot · Mathéroute</title>
+<link rel="stylesheet" href="quiz.css">
+</head>
+<body class="joueur">
+<div id="app" class="qz-main"></div>
+<script src="reseau.js"></script>
+<script>
+'use strict';
+/* Student phone: join with the PIN, then answer by tapping one of the four shapes. */
+const app = document.getElementById('app');
+let me = null;           // { player, name }
+try { me = JSON.parse(sessionStorage.getItem('qz-joueur') || 'null'); } catch (e) { me = null; }
+let last = '', timerPoll = null, sending = false;
+
+function joinScreen(pinGiven) {
+  document.body.style.background = '';
+  app.className = 'qz-main';
+  app.innerHTML = `<p class="qz-logo">Kahoot Mathéroute</p>
+    <form class="qz-card" id="f">
+      <input class="qz-input" id="pin" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="Code PIN" aria-label="Code PIN du jeu" value="${qzEsc(pinGiven || '')}">
+      <input class="qz-input" id="nom" maxlength="20" autocomplete="off" placeholder="Ton prénom" aria-label="Ton prénom">
+      <button class="qz-btn" id="go">Entrer</button>
+      <div class="qz-err" id="err"></div>
+    </form>`;
+  const f = document.getElementById('f');
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const pin = f.pin.value.replace(/\D/g, ''), nom = f.nom.value.trim(), err = document.getElementById('err');
+    if (pin.length !== 6) { err.textContent = 'Le code PIN a 6 chiffres.'; return; }
+    if (!nom) { err.textContent = 'Écris ton prénom.'; return; }
+    f.go.disabled = true; err.textContent = '';
+    try {
+      me = await qzCall('quiz_join', { p_pin: pin, p_name: nom });
+      sessionStorage.setItem('qz-joueur', JSON.stringify(me));
+      poll();
+    } catch (x) { err.textContent = x.message; f.go.disabled = false; }
+  };
+}
+
+function bottom(s) { return `<div class="qz-bottom"><span>${qzEsc(s.name)}</span><span>${s.score} pts</span></div>`; }
+
+function render(s) {
+  const sig = [s.state, s.index, s.answered, s.score].join('|');
+  if (sig === last) return; last = sig;
+  app.className = 'qz-main'; app.style.padding = '';
+  if (s.state === 'lobby') {
+    app.innerHTML = `<p class="qz-msg">Tu es dans la partie !</p><p class="qz-small">Regarde l’écran : ton nom est affiché.<br>Le jeu commence bientôt.</p><span class="qz-pill">${qzEsc(s.name)}</span>`;
+  } else if (s.state === 'question' && !s.answered) {
+    const q = s.question;
+    app.style.padding = '10px';
+    app.innerHTML = `<div class="qz-phone-q"><button class="qz-say" id="say" aria-label="Écouter la question">🔊</button><span>Question ${s.index + 1} sur ${s.total}</span></div>
+      <div class="qz-grid">${q.a.map((t, i) => `<button class="qz-tile" style="background:${QZ_SHAPES[i].color}" data-i="${i}" aria-label="${QZ_SHAPES[i].name} : ${qzEsc(t)}">${QZ_SHAPES[i].svg}<span>${qzEsc(t)}</span></button>`).join('')}</div>`;
+    document.getElementById('say').onclick = () => qzSay(q.s + '. ' + q.a.join(', '));
+    app.querySelectorAll('.qz-tile').forEach(b => b.onclick = () => answer(s.index, +b.dataset.i));
+  } else if (s.state === 'question') {
+    app.innerHTML = `<p class="qz-msg">Réponse envoyée !</p><p class="qz-small">Attends les autres…</p>`;
+  } else if (s.state === 'reveal' || s.state === 'board') {
+    app.style.padding = '0';
+    if (s.correct === true) app.innerHTML = `<div class="qz-result bon"><div class="big">Bonne réponse !</div><span class="qz-pill">+ ${s.points}</span><p>Tu es ${rang(s.rank)} sur ${s.players}</p></div>${bottom(s)}`;
+    else {
+      const r = QZ_SHAPES[s.right] || QZ_SHAPES[0];
+      app.innerHTML = `<div class="qz-result mauvais"><div class="big">${s.correct === false ? 'Oups !' : 'Temps écoulé !'}</div>
+        <p>La bonne réponse était :</p><span class="qz-pill" style="background:${r.color};display:flex;gap:10px;align-items:center"><span style="width:34px;display:inline-block">${r.svg}</span>${r.name}</span>
+        <p>Tu es ${rang(s.rank)} sur ${s.players}</p></div>${bottom(s)}`;
+    }
+  } else if (s.state === 'end') {
+    app.innerHTML = `<p class="qz-logo">Bravo !</p><p class="qz-msg">Tu as fini ${rang(s.rank)} sur ${s.players}</p><span class="qz-pill">${s.score} points</span>
+      <button class="qz-btn violet" id="again" style="max-width:360px">Jouer une autre partie</button>`;
+    document.getElementById('again').onclick = () => { sessionStorage.removeItem('qz-joueur'); me = null; last = ''; clearTimeout(timerPoll); joinScreen(); };
+  }
+}
+function rang(n) { return n === 1 ? '1er' : n + 'e'; }
+
+async function answer(index, choice) {
+  if (sending) return; sending = true;
+  app.innerHTML = `<p class="qz-msg">Réponse envoyée !</p><p class="qz-small">Attends les autres…</p>`;
+  try { await qzCall('quiz_answer', { p_player: me.player, p_index: index, p_choice: choice }); } catch (e) { /* the screen will update at the next poll */ }
+  sending = false; last = '';
+}
+
+async function poll() {
+  clearTimeout(timerPoll);
+  if (!me) return;
+  try {
+    const s = await qzCall('quiz_player_state', { p_player: me.player });
+    render(s);
+    if (s.state === 'end') return;
+  } catch (e) {
+    if (/introuvable/.test(e.message)) { sessionStorage.removeItem('qz-joueur'); me = null; joinScreen(); return; }
+  }
+  timerPoll = setTimeout(poll, 1000);
+}
+
+const pinUrl = new URLSearchParams(location.search).get('pin');
+if (me) poll(); else joinScreen(pinUrl);
+</script>
+</body>
+</html>
